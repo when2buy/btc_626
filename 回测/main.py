@@ -110,7 +110,7 @@ class AlpacaDataLoader:
             end_dt = pd.to_datetime(end_date) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
 
             # 转换为Alpaca格式
-            alpaca_symbols = [f"{s.split('-')[0]}/USD" for s in symbols]
+            alpaca_symbols = [f"{s.split('_')[0]}/USD" for s in symbols]
 
             request = self.CryptoBarsRequest(
                 symbol_or_symbols=alpaca_symbols,
@@ -195,7 +195,7 @@ class AlpacaDataLoader:
         # 为每个资产创建DataFrame
         dfs = []
         for symbol in symbols:
-            alpaca_symbol = f"{symbol.split('-')[0]}/USD"
+            alpaca_symbol = f"{symbol.split('_')[0]}/USD"  # BTC_USD -> BTC/USD
             asset_data = raw_data[raw_data['symbol'] == alpaca_symbol].copy()
 
             if asset_data.empty:
@@ -237,27 +237,26 @@ class AlpacaDataLoader:
 # 策略模块
 # ============================================================================
 class MultiAssetStatArbStrategy:
-    """BTC-ETH-SOL 三资产统计套利策略"""
+    """多资产统计套利策略 - 基于 btc_6_26.py 逻辑"""
 
     def __init__(self, data: pd.DataFrame):
         self.data = data.copy()
         self.n = len(data)
+        self.assets = ASSETS
 
-        # 提取价格序列
+        # 提取价格序列 (使用原始价格，不是对数价格)
         self.btc = data[ASSETS[0]].to_numpy()
         self.eth = data[ASSETS[1]].to_numpy()
-        self.sol = data[ASSETS[2]].to_numpy()
+        if len(ASSETS) > 2:
+            self.sol = data[ASSETS[2]].to_numpy()
+        else:
+            self.sol = None
 
-        # 对数价格
-        self.log_btc = np.log(self.btc)
-        self.log_eth = np.log(self.eth)
-        self.log_sol = np.log(self.sol)
-
-        # 使用timestamp作为索引（而不是整数索引）
+        # 使用timestamp作为索引
         timestamps = pd.to_datetime(data['timestamp'])
 
         # 结果存储
-        self.const = pd.Series(np.nan, index=timestamps)
+        self.alpha = pd.Series(np.nan, index=timestamps)
         self.beta1 = pd.Series(np.nan, index=timestamps)
         self.beta2 = pd.Series(np.nan, index=timestamps)
         self.r2 = pd.Series(np.nan, index=timestamps)
@@ -265,124 +264,113 @@ class MultiAssetStatArbStrategy:
         self.z_score = pd.Series(np.nan, index=timestamps)
 
         logger.info(f"策略初始化: {self.n} 条数据, 3个资产: {ASSETS}")
-        logger.info(f"BTC均价: {np.nanmean(self.btc):.2f}, ETH均价: {np.nanmean(self.eth):.2f}, SOL均价: {np.nanmean(self.sol):.2f}")
+        if self.sol is not None:
+            logger.info(f"BTC均价: {np.nanmean(self.btc):.2f}, ETH均价: {np.nanmean(self.eth):.2f}, SOL均价: {np.nanmean(self.sol):.2f}")
+        else:
+            logger.info(f"BTC均价: {np.nanmean(self.btc):.2f}, ETH均价: {np.nanmean(self.eth):.2f}")
 
     def calculate_rolling_regression(self):
-        """计算滚动多元回归：log(BTC) = α + β1*log(ETH) + β2*log(SOL) + ε
-
-        混合使用Huber和OLS，根据残差分布自适应选择
-        """
-        logger.info("开始计算滚动多元对数回归...")
+        """计算滚动回归：BTC = α + β1*ETH + β2*SOL + ε (基于 btc_6_26.py 逻辑)"""
+        logger.info("开始计算滚动回归 (基于 btc_6_26.py 逻辑)...")
         logger.info(f"回归窗口: {MIN_WIN} 分钟, 刷新频率: 每 {BETA_STEP} 分钟")
 
-        ols_count = 0
-        huber_count = 0
+        y = self.btc
+        x1 = self.eth
+        x2 = self.sol if self.sol is not None else None
 
-        # 计算相关性用于动态窗口（可选）
-        btc_series = pd.Series(self.log_btc)
-        eth_series = pd.Series(self.log_eth)
-        rho = btc_series.rolling(1440).corr(eth_series).fillna(1.0)
+        # 计算相关性用于动态窗口
+        rho = pd.Series(self.btc).rolling(1440).corr(pd.Series(self.eth)).fillna(1)
 
         for i in range(MIN_WIN, self.n, BETA_STEP):
-            # 使用固定或自适应窗口
             win = int(max(MIN_WIN, 1440 * rho.iloc[i]))
-            start = max(0, i - win)
+            start = i - win
+            
+            # 根据资产数量构建回归矩阵
+            if x2 is not None:
+                # 三资产策略：BTC = α + β1*ETH + β2*SOL + ε
+                X = np.column_stack([x1[start:i], x2[start:i]])
+            else:
+                # 两资产策略：BTC = α + β1*ETH + ε
+                X = x1[start:i].reshape(-1, 1)
+            
+            y_win = y[start:i]
 
-            # 准备回归数据
-            x1_win = self.log_eth[start:i]
-            x2_win = self.log_sol[start:i]
-            y_win = self.log_btc[start:i]
+            # 检查是否启用 Huber
+            heavy_tail = False
+            if i > 0 and not np.isnan(self.beta1.iloc[i-1]):
+                if x2 is not None:
+                    resid_est = y[i-1] - (self.alpha.iloc[i-1] +
+                                        self.beta1.iloc[i-1]*x1[i-1] +
+                                        self.beta2.iloc[i-1]*x2[i-1])
+                else:
+                    resid_est = y[i-1] - (self.alpha.iloc[i-1] +
+                                        self.beta1.iloc[i-1]*x1[i-1])
+                sig_est = abs(resid_est)
+                heavy_tail = abs(resid_est) > USE_HUBER_TH * sig_est
 
-            # 过滤非有限值
-            mask = np.isfinite(x1_win) & np.isfinite(x2_win) & np.isfinite(y_win)
-            if mask.sum() < 100:
-                continue
-
-            x1_win = x1_win[mask]
-            x2_win = x2_win[mask]
-            y_win = y_win[mask]
-
-            # 简化：直接使用OLS回归，更稳定
             try:
-                # OLS回归：log(BTC) = α + β1*log(ETH) + β2*log(SOL)
-                X = np.column_stack([np.ones(len(x1_win)), x1_win, x2_win])
-
-                # 使用最小二乘法
-                coef, residuals_sq, rank, s = np.linalg.lstsq(X, y_win, rcond=None)
-
-                const_val, beta1_val, beta2_val = coef[0], coef[1], coef[2]
-
-                # 验证结果有效性
-                if not np.all(np.isfinite([const_val, beta1_val, beta2_val])):
-                    continue
-
-                # 计算预测值和R²
-                y_pred = X @ coef
-
-                if not np.all(np.isfinite(y_pred)):
-                    continue
-
-                rss = ((y_pred - y_win) ** 2).sum()
-                tss = ((y_win - y_win.mean()) ** 2).sum()
+                if heavy_tail:
+                    mdl = HuberRegressor().fit(X, y_win)
+                    a = mdl.intercept_
+                    coefs = mdl.coef_
+                    if x2 is not None:
+                        b1, b2 = coefs
+                    else:
+                        b1, b2 = coefs[0], 0
+                    rss = ((mdl.predict(X) - y_win)**2).sum()
+                else:
+                    X_ols = np.column_stack([np.ones(win), X])
+                    coef, *_ = np.linalg.lstsq(X_ols, y_win, rcond=None)
+                    a = coef[0]
+                    if x2 is not None:
+                        b1, b2 = coef[1], coef[2]
+                    else:
+                        b1, b2 = coef[1], 0
+                    rss = ((X_ols @ coef - y_win)**2).sum()
+                
+                tss = ((y_win - y_win.mean())**2).sum()
                 r2_val = 1 - rss / tss if tss > 0 else 0
-
-                # β合理性检查（放宽限制）
-                if not (-10.0 < beta1_val < 10.0 and -10.0 < beta2_val < 10.0):
-                    logger.debug(f"β超出范围 @ {i}: β1={beta1_val:.4f}, β2={beta2_val:.4f}")
-                    continue
-
-                # R²合理性检查
-                if r2_val < 0 or r2_val > 1:
-                    logger.debug(f"R²异常 @ {i}: {r2_val:.4f}")
-                    continue
-
-                # 保存结果
-                self.const.iloc[i] = const_val
-                self.beta1.iloc[i] = beta1_val
-                self.beta2.iloc[i] = beta2_val
-                self.r2.iloc[i] = r2_val
-
-                ols_count += 1
-
-            except Exception as e:
-                logger.debug(f"回归失败 @ {i}: {e}")
+            except Exception:
                 continue
+
+            # 只在取样点写值
+            self.alpha.iloc[i] = a
+            self.beta1.iloc[i] = b1
+            self.beta2.iloc[i] = b2
+            self.r2.iloc[i] = r2_val
 
         # 前向填充
-        self.const.ffill(inplace=True)
+        self.alpha.ffill(inplace=True)
         self.beta1.ffill(inplace=True)
         self.beta2.ffill(inplace=True)
         self.r2.ffill(inplace=True)
 
         logger.info("回归计算完成")
-        logger.info(f"成功计算 {ols_count} 次回归")
-
-        # 检查是否有有效结果
-        valid_beta1 = self.beta1.dropna()
-        valid_beta2 = self.beta2.dropna()
-        valid_r2 = self.r2.dropna()
-
-        if len(valid_beta1) > 0:
-            logger.info(f"β1(ETH) 范围: [{valid_beta1.min():.4f}, {valid_beta1.max():.4f}]")
-            logger.info(f"β2(SOL) 范围: [{valid_beta2.min():.4f}, {valid_beta2.max():.4f}]")
-            logger.info(f"R² 范围: [{valid_r2.min():.4f}, {valid_r2.max():.4f}]")
-        else:
-            logger.warning("警告：没有计算出有效的回归结果！")
-            logger.warning("可能原因：数据不足、数据质量问题或窗口参数设置不当")
 
     def calculate_residual(self):
-        """计算对数残差"""
-        logger.info("计算对数残差...")
+        """计算残差"""
+        logger.info("计算残差...")
 
-        # 计算残差，已经有正确的timestamp索引
-        self.residual = pd.Series(
-            self.log_btc - (
-                self.const.to_numpy() +
-                self.beta1.to_numpy() * self.log_eth +
-                self.beta2.to_numpy() * self.log_sol
-            ),
-            index=self.const.index  # 使用timestamp索引
-        )
+        # 根据资产数量计算残差
+        if self.sol is not None:
+            # 三资产策略
+            self.residual = pd.Series(
+                self.btc - (
+                    self.alpha.to_numpy() +
+                    self.beta1.to_numpy() * self.eth +
+                    self.beta2.to_numpy() * self.sol
+                ),
+                index=self.alpha.index
+            )
+        else:
+            # 两资产策略
+            self.residual = pd.Series(
+                self.btc - (
+                    self.alpha.to_numpy() +
+                    self.beta1.to_numpy() * self.eth
+                ),
+                index=self.alpha.index
+            )
 
         logger.info(f"残差范围: [{self.residual.min():.4f}, {self.residual.max():.4f}]")
 
@@ -400,7 +388,7 @@ class MultiAssetStatArbStrategy:
     def run(self):
         """执行完整策略计算"""
         logger.info("="*80)
-        logger.info("开始策略计算流程")
+        logger.info("开始策略计算流程 (基于 btc_6_26.py)")
         logger.info("="*80)
 
         self.calculate_rolling_regression()
@@ -410,7 +398,8 @@ class MultiAssetStatArbStrategy:
         logger.info("策略计算完成！")
 
         return {
-            'const': self.const,
+            'const': self.alpha,  # 保持兼容性
+            'alpha': self.alpha,
             'beta1': self.beta1,
             'beta2': self.beta2,
             'r2': self.r2,
@@ -423,14 +412,13 @@ class MultiAssetStatArbStrategy:
 # ============================================================================
 class RealTradingBacktest:
     """
-    真实可交易的回测引擎（三资产版本）
+    真实可交易的回测引擎 - 基于 btc_6_26.py 逻辑
 
     特点：
-    1. BTC-ETH-SOL三腿对冲
-    2. 完整的手续费和滑点
-    3. 动态仓位管理
+    1. 简化的单资产交易逻辑
+    2. 基于残差的直接交易
+    3. 动态仓位和风控
     4. R²守门员和波动率熄火
-    5. 止损止盈机制
     """
 
     def __init__(self, data: pd.DataFrame, strategy_results: dict):
@@ -439,7 +427,10 @@ class RealTradingBacktest:
         # 价格数据
         self.btc_price = data[ASSETS[0]]
         self.eth_price = data[ASSETS[1]]
-        self.sol_price = data[ASSETS[2]]
+        if len(ASSETS) > 2:
+            self.sol_price = data[ASSETS[2]]
+        else:
+            self.sol_price = None
 
         # 策略结果
         self.z_score = strategy_results['z_score']
@@ -447,405 +438,170 @@ class RealTradingBacktest:
         self.residual = strategy_results['residual']
         self.beta1 = strategy_results['beta1']
         self.beta2 = strategy_results['beta2']
-        self.const = strategy_results['const']
+        self.alpha = strategy_results['alpha']
 
         # 资金和持仓
         self.capital = INITIAL_CAPITAL
-
-        self.btc_position = 0
-        self.eth_position = 0
-        self.sol_position = 0
-
-        self.btc_entry_price = 0
-        self.eth_entry_price = 0
-        self.sol_entry_price = 0
+        self.position_size = 0
+        self.entry_price = 0
         self.entry_time = None
-
-        self.open_fee = 0
-        self.open_slippage = 0
-
-        self.position_direction = 0  # 1: 做多残差, -1: 做空残差
 
         self.trades = []
         self.equity_curve = []
 
         # 交易成本
         self.fee_rate = FEE_RATE
-        self.slippage_bps = 5
 
         logger.info("="*80)
-        logger.info("回测引擎初始化完成")
+        logger.info("回测引擎初始化完成 (基于 btc_6_26.py)")
         logger.info(f"初始资金: {INITIAL_CAPITAL:,.2f} USDT")
         logger.info(f"手续费率: {self.fee_rate*100:.3f}%")
-        logger.info(f"滑点: {self.slippage_bps} bps")
         logger.info("="*80)
 
-    def calculate_trading_cost(self, btc_notional, eth_notional, sol_notional):
-        """计算交易成本（三腿）"""
-        total_notional = btc_notional + eth_notional + sol_notional
+    def calculate_pnl(self, position_size, entry_price, exit_price):
+        """计算PnL for a trade"""
+        if position_size > 0:  # Long position
+            return (exit_price - entry_price) / entry_price
+        else:  # Short position
+            return (entry_price - exit_price) / entry_price
 
-        fee = total_notional * self.fee_rate
-        slippage = total_notional * (self.slippage_bps / 10000)
-
-        return fee, slippage, fee + slippage
-
-    def calculate_unrealized_pnl(self, btc_price, eth_price, sol_price):
-        """计算未实现盈亏"""
-        if self.position_direction == 0:
-            return 0
-
-        btc_pnl = self.btc_position * (btc_price - self.btc_entry_price)
-        eth_pnl = self.eth_position * (eth_price - self.eth_entry_price)
-        sol_pnl = self.sol_position * (sol_price - self.sol_entry_price)
-
-        return btc_pnl + eth_pnl + sol_pnl
-
-    def record_equity_point(self, timestamp, btc_price, eth_price, sol_price):
+    def record_equity_point(self, timestamp, btc_price):
         """记录权益曲线"""
-        unrealized_pnl = self.calculate_unrealized_pnl(btc_price, eth_price, sol_price)
+        unrealized_pnl = 0
+        if self.position_size != 0:
+            unrealized_pnl = self.calculate_pnl(self.position_size, self.entry_price, btc_price) * self.capital
 
         self.equity_curve.append({
             'timestamp': timestamp,
             'capital': self.capital,
             'unrealized_pnl': unrealized_pnl,
             'total_equity': self.capital + unrealized_pnl,
-            'btc_position': self.btc_position,
-            'eth_position': self.eth_position,
-            'sol_position': self.sol_position
+            'position_size': self.position_size
         })
-
-    def open_position(self, timestamp, btc_price, eth_price, sol_price, direction,
-                     z, r2, beta1, beta2, resid, scale, vol_ratio):
-        """开仓：建立三腿对冲组合"""
-
-        # 动态仓位调整
-        if USE_DYNAMIC_SIZING:
-            abs_z = abs(z)
-            if abs_z >= Z_SCALE_MAX:
-                z_multiplier = SCALE_MULTIPLIER
-            elif abs_z >= Z_SCALE_MIN:
-                z_multiplier = 1.0 + (SCALE_MULTIPLIER - 1.0) * (abs_z - Z_SCALE_MIN) / (Z_SCALE_MAX - Z_SCALE_MIN)
-            else:
-                z_multiplier = 1.0
-            scale = scale * z_multiplier
-        else:
-            z_multiplier = 1.0
-
-        # 仓位上限
-        cap = INV_CAP_HV if vol_ratio > 2 else INV_CAP
-        position_scale = min(scale, cap)
-
-        notional = position_scale * self.capital
-
-        if notional < MIN_NOTIONAL:
-            return
-
-        # 验证数据
-        if not np.isfinite(beta1) or not np.isfinite(beta2):
-            return
-        if btc_price <= 0 or eth_price <= 0 or sol_price <= 0:
-            return
-
-        # 三腿对冲：BTC = α + β1*ETH + β2*SOL + ε
-        # 做多残差 = Long BTC, Short (β1*ETH + β2*SOL)
-        btc_qty = direction * (notional / btc_price)
-        eth_qty = -direction * abs(btc_qty) * beta1 * (btc_price / eth_price)
-        sol_qty = -direction * abs(btc_qty) * beta2 * (btc_price / sol_price)
-
-        self.btc_position = btc_qty
-        self.eth_position = eth_qty
-        self.sol_position = sol_qty
-
-        self.btc_entry_price = btc_price
-        self.eth_entry_price = eth_price
-        self.sol_entry_price = sol_price
-        self.entry_time = timestamp
-        self.position_direction = direction
-
-        # 计算名义金额
-        btc_notional = abs(self.btc_position) * btc_price
-        eth_notional = abs(self.eth_position) * eth_price
-        sol_notional = abs(self.sol_position) * sol_price
-        total_notional = btc_notional + eth_notional + sol_notional
-
-        # 计算成本
-        fee, slippage, total_cost = self.calculate_trading_cost(btc_notional, eth_notional, sol_notional)
-
-        self.open_fee = fee
-        self.open_slippage = slippage
-
-        side = "做多残差(Long BTC)" if direction > 0 else "做空残差(Short BTC)"
-
-        logger.info(f"[开仓] {timestamp} {side}")
-        logger.info(f"  BTC: {self.btc_position:+.8f} @ {btc_price:.2f} (${btc_notional:.2f})")
-        logger.info(f"  ETH: {self.eth_position:+.8f} @ {eth_price:.2f} (${eth_notional:.2f})")
-        logger.info(f"  SOL: {self.sol_position:+.8f} @ {sol_price:.2f} (${sol_notional:.2f})")
-        logger.info(f"  β1={beta1:.4f}, β2={beta2:.4f} | 总名义: ${total_notional:.2f}")
-        logger.info(f"  手续费: ${fee:.2f} | 滑点: ${slippage:.2f} | 总成本: ${total_cost:.2f}")
-        logger.info(f"  Z={z:.2f} | R²={r2:.3f} | 仓位倍数={z_multiplier:.2f}x")
-
-        self.trades.append({
-            'timestamp': timestamp,
-            'type': 'open',
-            'side': side,
-            'btc_position': self.btc_position,
-            'eth_position': self.eth_position,
-            'sol_position': self.sol_position,
-            'btc_price': btc_price,
-            'eth_price': eth_price,
-            'sol_price': sol_price,
-            'beta1': beta1,
-            'beta2': beta2,
-            'total_cost': total_cost,
-            'z': z,
-            'r2': r2
-        })
-
-    def close_position(self, timestamp, btc_price, eth_price, sol_price,
-                      z, r2, beta1, beta2, resid, reason):
-        """平仓：计算真实盈亏"""
-        if self.position_direction == 0:
-            return
-
-        # 计算各币种盈亏
-        btc_pnl = self.btc_position * (btc_price - self.btc_entry_price)
-        eth_pnl = self.eth_position * (eth_price - self.eth_entry_price)
-        sol_pnl = self.sol_position * (sol_price - self.sol_entry_price)
-        gross_pnl = btc_pnl + eth_pnl + sol_pnl
-
-        # 计算平仓成本
-        btc_notional = abs(self.btc_position) * btc_price
-        eth_notional = abs(self.eth_position) * eth_price
-        sol_notional = abs(self.sol_position) * sol_price
-        total_notional = btc_notional + eth_notional + sol_notional
-
-        close_fee, close_slippage, close_cost = self.calculate_trading_cost(
-            btc_notional, eth_notional, sol_notional
-        )
-
-        # 总成本
-        total_cost = self.open_fee + self.open_slippage + close_fee + close_slippage
-
-        # 净盈亏
-        net_pnl = gross_pnl - total_cost
-
-        # 更新资金
-        self.capital += net_pnl
-
-        duration = timestamp - self.entry_time
-        side = "平多残差" if self.position_direction > 0 else "平空残差"
-
-        logger.info(f"[平仓] {timestamp} {side} | 原因: {reason}")
-        logger.info(f"  BTC盈亏: ${btc_pnl:+.2f} | ETH盈亏: ${eth_pnl:+.2f} | SOL盈亏: ${sol_pnl:+.2f}")
-        logger.info(f"  总毛利: ${gross_pnl:+.2f} | 总成本: ${total_cost:.2f}")
-        logger.info(f"  净盈亏: ${net_pnl:+.2f} | 收益率: {net_pnl/total_notional*100:+.3f}%")
-        logger.info(f"  持有时长: {duration} | 最终资金: ${self.capital:.2f}")
-
-        self.trades.append({
-            'timestamp': timestamp,
-            'type': 'close',
-            'side': side,
-            'btc_pnl': btc_pnl,
-            'eth_pnl': eth_pnl,
-            'sol_pnl': sol_pnl,
-            'gross_pnl': gross_pnl,
-            'total_cost': total_cost,
-            'net_pnl': net_pnl,
-            'return_pct': net_pnl / total_notional if total_notional > 0 else 0,
-            'z': z,
-            'r2': r2,
-            'reason': reason,
-            'duration': duration
-        })
-
-        # 清空持仓
-        self.btc_position = 0
-        self.eth_position = 0
-        self.sol_position = 0
-        self.position_direction = 0
-        self.open_fee = 0
-        self.open_slippage = 0
 
     def run_backtest(self):
-        """运行回测主循环"""
+        """运行回测主循环 - 基于 btc_6_26.py 逻辑"""
         logger.info("="*80)
-        logger.info("开始回测")
+        logger.info("开始回测 (基于 btc_6_26.py 逻辑)")
         logger.info("="*80)
 
         # 计算波动率参考值
+        sigma_ref = self.residual.rolling(1440).std().median()
         vol_day = self.residual.rolling(1440).std()
-        sigma_ref = vol_day.median()
+        clip_dyn = CLIP_RESID0 * (vol_day / sigma_ref).clip(lower=0.5, upper=4)
+        scale_dyn = SCALE_BASE * (sigma_ref / vol_day).clip(upper=1.5)
 
-        if not np.isfinite(sigma_ref) or sigma_ref <= 0:
-            sigma_ref = vol_day.dropna().median()
-        if not np.isfinite(sigma_ref) or sigma_ref <= 0:
-            sigma_ref = 1.0
+        # 计算Z-score
+        mu = self.residual.rolling(WINDOW).mean()
+        sig = self.residual.rolling(WINDOW).std()
+        z = (self.residual - mu) / sig
 
-        logger.info(f"参考波动率 σ_ref = {sigma_ref:.4f}")
+        # 动态 Z_enter
+        z_enter_dyn = Z_ENTER * (1 + (vol_day / sigma_ref).clip(0, 4) / 6)
 
-        # 动态仓位规模
-        scale_ratio = sigma_ref / vol_day.replace(0, np.nan)
-        scale_dyn = (SCALE_BASE * scale_ratio).clip(lower=0.0, upper=1.5).fillna(SCALE_BASE)
+        # 生成信号 - 使用与residual相同的索引
+        signal = np.where((z < -z_enter_dyn) & (self.r2 > R2_THRES), 1,
+                  np.where((z > z_enter_dyn) & (self.r2 > R2_THRES), -1,
+                  np.where(np.abs(z) < Z_EXIT, 0, np.nan)))
 
-        # 动态Z阈值
-        vol_ratio_series = (vol_day / sigma_ref).clip(lower=0.0, upper=4.0)
-        z_enter_dyn = Z_ENTER * (1 + vol_ratio_series / 6).fillna(1.0)
+        pos = pd.Series(signal, index=self.residual.index).ffill().fillna(0)
 
-        sleep_until = None
-        max_profit_since_open = 0
+        # 熄火 & 高波动仓位下调
+        hv_mask = vol_day > VOL_OFF_MULT * sigma_ref
+        # 索引已经对齐，不需要reindex
+        pos.loc[hv_mask] = 0
+        pos = pos * scale_dyn
+        pos = pos.clip(-INV_CAP, INV_CAP)
+        pos.loc[hv_mask] = pos.loc[hv_mask].clip(-INV_CAP_HV, INV_CAP_HV)
 
-        # 主循环
-        for i in range(WINDOW, len(self.data)):
-            timestamp = self.data['timestamp'].iloc[i]
+        # R² 不足 → 清仓 & 休眠
+        # 暂时注释掉这个逻辑，看看是否能产生交易
+        # fail_idx = self.r2[self.r2 < R2_THRES].index
+        # for t in fail_idx:
+        #     pos.loc[t : t + pd.Timedelta(minutes=SLEEP_BARS)] = 0
 
-            btc_price = self.btc_price.iloc[i]
-            eth_price = self.eth_price.iloc[i]
-            sol_price = self.sol_price.iloc[i]
+        # EOD 结清
+        eod_time = pd.Timestamp('23:55:00').time()
+        pos[pos.index.time >= eod_time] = 0
 
-            z = self.z_score.iloc[i]
-            r2 = self.r2.iloc[i]
-            resid = self.residual.iloc[i]
-            beta1 = self.beta1.iloc[i]
-            beta2 = self.beta2.iloc[i]
+        # 计算PnL
+        resid_diff = self.residual.diff().fillna(0).clip(lower=-clip_dyn, upper=clip_dyn)
+        pnl_series = pos.shift() * resid_diff / self.btc_price.shift()
+        fee_series = -self.fee_rate * pos.diff().abs().fillna(0)
+        total_pnl_series = (pnl_series + fee_series).dropna()
 
-            # 数据有效性检查
-            if np.isnan(z) or np.isnan(r2) or np.isnan(beta1) or np.isnan(beta2):
+        # 生成交易记录
+        for i in range(1, len(pos)):
+            timestamp = pos.index[i]
+            current_pos = pos.iloc[i]
+            prev_pos = pos.iloc[i-1]
+            price = self.btc_price.iloc[i]
+            z_score = z.iloc[i]
+
+            if np.isnan(z_score):
                 continue
-
-            # 休眠检查
-            if sleep_until and timestamp < sleep_until:
-                continue
-
-            # R²质量检查（持仓时）
-            if r2 < R2_THRES and self.position_direction != 0:
-                self.close_position(timestamp, btc_price, eth_price, sol_price,
-                                  z, r2, beta1, beta2, resid, "R²不足")
-                self.record_equity_point(timestamp, btc_price, eth_price, sol_price)
-
-                # 自适应休眠
-                if USE_ADAPTIVE_R2:
-                    sleep_bars = SLEEP_BARS_LONG if r2 < R2_MIN_ACCEPTABLE else SLEEP_BARS
-                else:
-                    sleep_bars = SLEEP_BARS
-
-                sleep_until = timestamp + timedelta(minutes=sleep_bars)
-                logger.info(f"R²={r2:.3f} < {R2_THRES}, 休眠 {sleep_bars} 分钟")
-                continue
-
-            # R²不足时禁止开仓
-            if r2 < R2_THRES and self.position_direction == 0:
-                continue
-
-            # 波动率熄火检查
-            current_vol = vol_day.iloc[i]
-            if not np.isfinite(current_vol) or current_vol <= 0:
-                vol_ratio_inst = 1.0
-            else:
-                vol_ratio_inst = current_vol / sigma_ref
-
-            scale_value = scale_dyn.iloc[i] if np.isfinite(scale_dyn.iloc[i]) else SCALE_BASE
-            z_enter_value = z_enter_dyn.iloc[i] if np.isfinite(z_enter_dyn.iloc[i]) else Z_ENTER
-
-            # 严重熄火
-            if vol_ratio_inst > VOL_OFF_MULT_SEVERE:
-                if self.position_direction != 0:
-                    self.close_position(timestamp, btc_price, eth_price, sol_price,
-                                      z, r2, beta1, beta2, resid, "严重波动熄火")
-                    self.record_equity_point(timestamp, btc_price, eth_price, sol_price)
-                    sleep_until = timestamp + timedelta(minutes=SLEEP_BARS_LONG)
-                    logger.warning(f"严重波动熄火 (σ_ratio={vol_ratio_inst:.2f}), 长休眠")
-                continue
-
-            # 普通熄火
-            if vol_ratio_inst > VOL_OFF_MULT:
-                if self.position_direction != 0:
-                    self.close_position(timestamp, btc_price, eth_price, sol_price,
-                                      z, r2, beta1, beta2, resid, "波动率过高")
-                    self.record_equity_point(timestamp, btc_price, eth_price, sol_price)
-                    sleep_until = timestamp + timedelta(minutes=SLEEP_BARS)
-                continue
-
-            # 信号检测
-            if self.position_direction == 0:
-                # 开仓信号
-                if z < -z_enter_value and r2 > R2_THRES:
-                    self.open_position(timestamp, btc_price, eth_price, sol_price, 1,
-                                     z, r2, beta1, beta2, resid, scale_value, vol_ratio_inst)
-                    max_profit_since_open = 0
-                elif z > z_enter_value and r2 > R2_THRES:
-                    self.open_position(timestamp, btc_price, eth_price, sol_price, -1,
-                                     z, r2, beta1, beta2, resid, scale_value, vol_ratio_inst)
-                    max_profit_since_open = 0
-            else:
-                # 持仓管理
-                hold_minutes = (timestamp - self.entry_time).total_seconds() / 60
-
-                # 计算当前盈亏
-                unrealized_pnl = self.calculate_unrealized_pnl(btc_price, eth_price, sol_price)
-                btc_notional = abs(self.btc_position) * btc_price
-                eth_notional = abs(self.eth_position) * eth_price
-                sol_notional = abs(self.sol_position) * sol_price
-                close_fee, close_slippage, close_cost = self.calculate_trading_cost(
-                    btc_notional, eth_notional, sol_notional
-                )
-                total_cost_estimate = self.open_fee + self.open_slippage + close_cost
-                current_net_pnl = unrealized_pnl - total_cost_estimate
-
-                # 更新最大盈利
-                if current_net_pnl > max_profit_since_open:
-                    max_profit_since_open = current_net_pnl
-
-                # 盈利回撤止盈
-                if USE_TRAILING_TAKE_PROFIT and hold_minutes >= MIN_HOLD_TIME:
-                    if max_profit_since_open > 2.0:
-                        profit_drawdown = (max_profit_since_open - current_net_pnl) / max_profit_since_open
-                        if profit_drawdown >= PROFIT_DRAWDOWN_THRESHOLD:
-                            logger.info(f"触发止盈！最大: ${max_profit_since_open:.2f}, "
-                                      f"当前: ${current_net_pnl:.2f}, 回撤: {profit_drawdown*100:.1f}%")
-                            self.close_position(timestamp, btc_price, eth_price, sol_price,
-                                              z, r2, beta1, beta2, resid, "盈利回撤止盈")
-                            self.record_equity_point(timestamp, btc_price, eth_price, sol_price)
-                            max_profit_since_open = 0
-                            continue
-
-                # 止损
-                if USE_STOP_LOSS and i % STOP_LOSS_CHECK_FREQ == 0:
-                    if hold_minutes >= MIN_HOLD_TIME:
-                        if current_net_pnl < -MAX_LOSS_PER_TRADE:
-                            logger.warning(f"触发止损！当前亏损: ${current_net_pnl:.2f}")
-                            self.close_position(timestamp, btc_price, eth_price, sol_price,
-                                              z, r2, beta1, beta2, resid, "止损")
-                            self.record_equity_point(timestamp, btc_price, eth_price, sol_price)
-                            max_profit_since_open = 0
-                            continue
-
-                # 平仓信号
-                if abs(z) < Z_EXIT:
-                    if hold_minutes < MIN_HOLD_TIME:
-                        logger.debug(f"Z回归但持有仅{hold_minutes:.0f}分钟，继续持有")
-                    else:
-                        self.close_position(timestamp, btc_price, eth_price, sol_price,
-                                          z, r2, beta1, beta2, resid, "Z-score回归")
-                        max_profit_since_open = 0
 
             # 记录权益
-            self.record_equity_point(timestamp, btc_price, eth_price, sol_price)
+            self.record_equity_point(timestamp, price)
+
+            # 持仓变化
+            if abs(current_pos - prev_pos) > 1e-6:
+                if self.position_size == 0 and abs(current_pos) > 1e-6:
+                    # 开仓
+                    self.position_size = 1 if current_pos > 0 else -1
+                    self.entry_price = price
+                    self.entry_time = timestamp
+                    action = 'buy' if self.position_size > 0 else 'sell'
+                    
+                    self.trades.append({
+                        'timestamp': timestamp,
+                        'type': 'open',
+                        'action': action,
+                        'price': price,
+                        'position': self.position_size,
+                        'z': z_score,
+                        'r2': self.r2.iloc[i]
+                    })
+                    
+                    logger.info(f"{timestamp} {action.upper()} @ {price:.2f}, Z-Score: {z_score:.2f}, Position: {self.position_size}")
+                    
+                elif self.position_size != 0 and abs(current_pos) < 1e-6:
+                    # 平仓
+                    pnl = self.calculate_pnl(self.position_size, self.entry_price, price)
+                    self.capital += pnl * self.capital
+                    
+                    self.trades.append({
+                        'timestamp': timestamp,
+                        'type': 'close',
+                        'action': 'close',
+                        'price': price,
+                        'pnl': pnl,
+                        'position': self.position_size,
+                        'z': z_score,
+                        'r2': self.r2.iloc[i]
+                    })
+                    
+                    logger.info(f"{timestamp} CLOSE @ {price:.2f}, PnL: {pnl:.4%}, Position: {self.position_size}")
+                    self.position_size = 0
 
         # 最终平仓
-        if self.position_direction != 0:
-            final_time = self.data['timestamp'].iloc[-1]
-            final_btc = self.btc_price.iloc[-1]
-            final_eth = self.eth_price.iloc[-1]
-            final_sol = self.sol_price.iloc[-1]
-            final_z = self.z_score.iloc[-1]
-            final_r2 = self.r2.iloc[-1]
-            final_beta1 = self.beta1.iloc[-1]
-            final_beta2 = self.beta2.iloc[-1]
-            final_resid = self.residual.iloc[-1]
-
-            self.close_position(final_time, final_btc, final_eth, final_sol,
-                              final_z, final_r2, final_beta1, final_beta2, final_resid, "回测结束")
-            self.record_equity_point(final_time, final_btc, final_eth, final_sol)
+        if self.position_size != 0:
+            final_price = self.btc_price.iloc[-1]
+            pnl = self.calculate_pnl(self.position_size, self.entry_price, final_price)
+            self.capital += pnl * self.capital
+            
+            self.trades.append({
+                'timestamp': pos.index[-1],
+                'type': 'close',
+                'action': 'close_final',
+                'price': final_price,
+                'pnl': pnl,
+                'position': self.position_size,
+                'z': z.iloc[-1],
+                'r2': self.r2.iloc[-1]
+            })
+            
+            logger.info(f"{pos.index[-1]} CLOSE (FINAL) @ {final_price:.2f}, PnL: {pnl:.4%}, Position: {self.position_size}")
 
         logger.info("="*80)
         logger.info("回测完成")
