@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Data cache
+回测/data_cache/*.csv
+
+# Output files (can be regenerated)
+回测/output/*.png
+回测/output/*.csv
+回测/output/*.json
+
+# Empty placeholder files
+回测/timeseries_data.csv
+回测/trades_record.csv
